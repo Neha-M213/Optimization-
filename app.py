@@ -1,4 +1,4 @@
-import streamlit as st
+Import streamlit as st
 import numpy as np
 import pandas as pd
 import plotly.graph_objects as go
@@ -477,27 +477,46 @@ def solve_simplex_dual(obj_type, c, A, signs, b):
 # HELPER: DYNAMIC BRANCH & BOUND ENGINE (FRACTIONS)
 # ==========================================
 def solve_branch_and_bound_tree(obj_type, c, A_init, signs_init, b_init):
+    def _effective_status(res_tuple):
+        st = res_tuple[0]
+        state = res_tuple[12]
+        if st == "Optimal" and state is not None:
+            for pos, b_idx in enumerate(state["basis_indices"]):
+                if state["var_names"][b_idx].startswith("A") and state["rhs"][pos] > 0:
+                    return "Infeasible"
+        return st
+
     nodes, queue = [], []
     res = solve_simplex_big_m(obj_type, c, A_init, signs_init, b_init)
-    status, sol, z_val = res[0], res[1], res[2]
+    status = _effective_status(res)
+    sol, z_val = res[1], res[2]
+    is_root_int = (status == "Optimal" and all(val.denominator == 1 for val in sol))
+    best_z = z_val if is_root_int else None
+
     root_node = {
         "id": "P0",
-        "label": f"P0 (Root)\nZ = {fmt_frac(z_val)}\n" + ", ".join([f"x{j+1}={fmt_frac(sol[j])}" for j in range(len(c))]),
+        "label": f"P0 (Root)\nZ = {fmt_frac(z_val)}\n" + ", ".join([f"x{j+1}={fmt_frac(sol[j])}" for j in range(len(c))]) if status == "Optimal" else f"P0 (Root)\n{status}",
         "status": status,
         "z": z_val if status == "Optimal" else (Fraction(-10**9, 1) if obj_type == "Maximize" else Fraction(10**9, 1)),
         "sol": sol, "A": A_init, "signs": signs_init, "b": b_init,
-        "fill": "#2563eb" if status == "Optimal" else "#059669"
+        "fill": "#059669" if is_root_int else ("#2563eb" if status == "Optimal" else "#dc2626")
     }
     nodes.append(root_node)
-    queue.append(root_node)
+    if status == "Optimal" and not is_root_int:
+        queue.append(root_node)
 
     tree_edges = []
     node_counter = 1
 
-    while queue and len(nodes) < 12:
-        curr = queue.pop(0)
+    while queue and len(nodes) < 50:
+        best_idx = max(range(len(queue)), key=lambda idx: queue[idx]["z"]) if obj_type == "Maximize" else min(range(len(queue)), key=lambda idx: queue[idx]["z"])
+        curr = queue.pop(best_idx)
         if curr["status"] != "Optimal":
             continue
+        if best_z is not None:
+            if (obj_type == "Maximize" and curr["z"] < best_z) or (obj_type == "Minimize" and curr["z"] > best_z):
+                continue
+
         sol = curr["sol"]
         if all(val.denominator == 1 for val in sol):
             continue
@@ -521,12 +540,18 @@ def solve_branch_and_bound_tree(obj_type, c, A_init, signs_init, b_init):
             new_b = np.append(curr["b"], new_val)
 
             res_sub = solve_simplex_big_m(obj_type, c, new_A, new_signs, new_b)
-            st, sol_sub, z_sub = res_sub[0], res_sub[1], res_sub[2]
+            st = _effective_status(res_sub)
+            sol_sub, z_sub = res_sub[1], res_sub[2]
             child_id = f"P{node_counter}"
             node_counter += 1
 
+            is_sub_int = (st == "Optimal" and all(v.denominator == 1 for v in sol_sub))
+            if is_sub_int:
+                if best_z is None or (obj_type == "Maximize" and z_sub > best_z) or (obj_type == "Minimize" and z_sub < best_z):
+                    best_z = z_sub
+
             c_label = f"{child_id} (x{frac_idx+1} {sign_str} {new_val})\nZ = {fmt_frac(z_sub)}\n" + ", ".join([f"x{j+1}={fmt_frac(sol_sub[j])}" for j in range(len(c))]) if st == "Optimal" else f"{child_id} (x{frac_idx+1} {sign_str} {new_val})\n{st}"
-            fill_col = '#2563eb' if st == "Optimal" else '#059669'
+            fill_col = "#059669" if is_sub_int else ("#2563eb" if st == "Optimal" else "#dc2626")
 
             node_obj = {
                 "id": child_id, "label": c_label, "status": st,
@@ -535,8 +560,9 @@ def solve_branch_and_bound_tree(obj_type, c, A_init, signs_init, b_init):
             }
             nodes.append(node_obj)
             tree_edges.append((curr["id"], child_id, f"x{frac_idx+1} {sign_str} {new_val}"))
-            if st == "Optimal":
-                queue.append(node_obj)
+            if st == "Optimal" and not is_sub_int:
+                if best_z is None or (obj_type == "Maximize" and z_sub >= best_z) or (obj_type == "Minimize" and z_sub <= best_z):
+                    queue.append(node_obj)
 
     return nodes, tree_edges
 
